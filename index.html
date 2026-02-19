@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Gyroscope Ball - Three.js</title>
+    <style>
+        body {
+            margin: 0;
+            overflow: hidden; /* Prevent scrolling */
+            background-color: #111;
+            font-family: sans-serif;
+            touch-action: none; /* Prevent standard touch actions */
+        }
+        canvas {
+            display: block;
+        }
+        #overlay {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: rgba(0, 0, 0, 0.8);
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            z-index: 10;
+            color: white;
+            text-align: center;
+        }
+        #start-btn {
+            padding: 15px 30px;
+            font-size: 1.2rem;
+            background-color: #ff3333;
+            color: white;
+            border: none;
+            border-radius: 50px;
+            cursor: pointer;
+            margin-top: 20px;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+            box-shadow: 0 4px 15px rgba(255, 51, 51, 0.4);
+        }
+        #debug {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            color: lime;
+            font-family: monospace;
+            pointer-events: none;
+            z-index: 5;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="overlay">
+        <h1>Tilt Control</h1>
+        <p>Tilt your phone to move the ball.</p>
+        <button id="start-btn">Start Experience</button>
+    </div>
+
+    <div id="debug"></div>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js"
+            }
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+
+        // --- Configuration ---
+        const BALL_RADIUS = 1;
+        const FLOOR_SIZE = 20;
+        const MAX_VELOCITY = 0.5;
+        const FRICTION = 0.96; // 1 = no friction, 0 = stops instantly
+        const TILT_SENSITIVITY = 0.02;
+
+        // --- Variables ---
+        let camera, scene, renderer;
+        let ball, floor;
+        let velocity = { x: 0, z: 0 };
+        let tilt = { beta: 0, gamma: 0 }; // Stores gyroscope data
+
+        const debugEl = document.getElementById('debug');
+        const startBtn = document.getElementById('start-btn');
+        const overlay = document.getElementById('overlay');
+
+        init();
+
+        function init() {
+            // 1. Scene Setup
+            scene = new THREE.Scene();
+            scene.background = new THREE.Color(0x222222);
+            scene.fog = new THREE.Fog(0x222222, 10, 40);
+
+            // 2. Camera
+            camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.1, 100);
+            camera.position.set(0, 15, 10); // High angle view
+            camera.lookAt(0, 0, 0);
+
+            // 3. Renderer
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.shadowMap.enabled = true;
+            document.body.appendChild(renderer.domElement);
+
+            // 4. Lighting
+            const ambientLight = new THREE.AmbientLight(0xffffff, 0.5);
+            scene.add(ambientLight);
+
+            const dirLight = new THREE.DirectionalLight(0xffffff, 1);
+            dirLight.position.set(5, 10, 5);
+            dirLight.castShadow = true;
+            dirLight.shadow.camera.top = 10;
+            dirLight.shadow.camera.bottom = -10;
+            dirLight.shadow.camera.left = -10;
+            dirLight.shadow.camera.right = 10;
+            scene.add(dirLight);
+
+            // 5. Create Objects
+            createFloor();
+            createBall();
+
+            // 6. Listeners
+            window.addEventListener('resize', onWindowResize);
+            startBtn.addEventListener('click', requestGyroPermission);
+        }
+
+        function createBall() {
+            const geometry = new THREE.SphereGeometry(BALL_RADIUS, 32, 32);
+            const material = new THREE.MeshStandardMaterial({ 
+                color: 0xff3333,
+                roughness: 0.4,
+                metalness: 0.1
+            });
+            ball = new THREE.Mesh(geometry, material);
+            ball.castShadow = true;
+            ball.position.y = BALL_RADIUS; // Sit on floor
+            scene.add(ball);
+        }
+
+        function createFloor() {
+            // Grid helper for visual reference
+            const gridHelper = new THREE.GridHelper(FLOOR_SIZE, 20, 0x444444, 0x333333);
+            scene.add(gridHelper);
+
+            // Invisible plane for shadow receiving
+            const planeGeometry = new THREE.PlaneGeometry(FLOOR_SIZE, FLOOR_SIZE);
+            const planeMaterial = new THREE.MeshStandardMaterial({ color: 0x222222 });
+            floor = new THREE.Mesh(planeGeometry, planeMaterial);
+            floor.rotation.x = -Math.PI / 2;
+            floor.receiveShadow = true;
+            scene.add(floor);
+        }
+
+        // --- Gyroscope Logic ---
+        function requestGyroPermission() {
+            // iOS 13+ requires permission
+            if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+                DeviceOrientationEvent.requestPermission()
+                    .then(response => {
+                        if (response === 'granted') {
+                            startExperience();
+                        } else {
+                            alert('Permission denied. Reload to try again.');
+                        }
+                    })
+                    .catch(console.error);
+            } else {
+                // Non-iOS 13+ devices (Android, older iOS) usually just work
+                startExperience();
+            }
+        }
+
+        function startExperience() {
+            overlay.style.display = 'none';
+            window.addEventListener('deviceorientation', handleOrientation);
+            animate();
+        }
+
+        function handleOrientation(event) {
+            // Beta: Front/Back tilt [-180, 180]
+            // Gamma: Left/Right tilt [-90, 90]
+            
+            // Constrain values to avoid extreme flips
+            let b = event.beta || 0;
+            let g = event.gamma || 0;
+
+            // Simple clamping
+            if (b > 90) b = 90;
+            if (b < -90) b = -90;
+            
+            tilt.beta = b;
+            tilt.gamma = g;
+            
+            // debugEl.innerHTML = `B: ${b.toFixed(1)} <br> G: ${g.toFixed(1)}`;
+        }
+
+        // --- Animation Loop ---
+        function animate() {
+            requestAnimationFrame(animate);
+
+            // Physics Logic
+            if (ball) {
+                // Apply force based on tilt
+                // Tilt Forward (Beta < 0 on some devices, depends on orientation)
+                // We map tilt to acceleration
+                
+                // Add acceleration to velocity
+                velocity.x += tilt.gamma * TILT_SENSITIVITY * 0.01;
+                velocity.z += tilt.beta * TILT_SENSITIVITY * 0.01;
+
+                // Apply Friction
+                velocity.x *= FRICTION;
+                velocity.z *= FRICTION;
+
+                // Update Position
+                ball.position.x += velocity.x;
+                ball.position.z += velocity.z;
+
+                // Wall Collision (Bounce off the imaginary walls of the grid)
+                const limit = FLOOR_SIZE / 2 - BALL_RADIUS;
+                
+                if (ball.position.x > limit) {
+                    ball.position.x = limit;
+                    velocity.x *= -0.5; // Bounce
+                } else if (ball.position.x < -limit) {
+                    ball.position.x = -limit;
+                    velocity.x *= -0.5;
+                }
+
+                if (ball.position.z > limit) {
+                    ball.position.z = limit;
+                    velocity.z *= -0.5;
+                } else if (ball.position.z < -limit) {
+                    ball.position.z = -limit;
+                    velocity.z *= -0.5;
+                }
+                
+                // Rolling effect (Visual only)
+                ball.rotation.x += velocity.z;
+                ball.rotation.z -= velocity.x;
+            }
+
+            renderer.render(scene, camera);
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+    </script>
+</body>
+</html>
